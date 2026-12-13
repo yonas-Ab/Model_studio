@@ -1,0 +1,6 @@
+{
+  "name": "Sae Model Studio",
+  "description": "Native Android AI model management, llama.cpp inference, LoRA adapters, embeddings, and local OpenAI-compatible API server.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

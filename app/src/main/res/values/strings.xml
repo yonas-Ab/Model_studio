@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">Sae Model Studio</string>
+    <string name="notif_channel_runtime_name">Inference &amp; API Server</string>
+    <string name="notif_channel_runtime_desc">Active local llama.cpp model runtime, downloads, and OpenAI-compatible HTTP server</string>
+    <string name="notif_channel_download_name">Model Downloads</string>
+    <string name="notif_channel_download_desc">Progress notifications for GGUF model and LoRA adapter downloads</string>
+    <string name="action_stop_server">Stop Server</string>
+    <string name="action_stop_generation">Stop Generation</string>
+    <string name="biometric_reveal_title">Authenticate to Reveal API Key</string>
+    <string name="biometric_reveal_subtitle">Confirm device lock or biometrics to view your Sae Model Studio Bearer token</string>
+</resources>
