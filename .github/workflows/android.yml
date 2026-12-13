@@ -24,11 +24,7 @@ jobs:
       - name: Set up Android SDK & NDK 29 + CMake 3.31.6
         uses: android-actions/setup-android@v3
         with:
-          packages: |
-            platforms;android-36
-            build-tools;36.0.0
-            ndk;29.0.13113456
-            cmake;3.31.6
+          packages: "platforms;android-36 platforms;android-36.1 build-tools;36.0.0 ndk;29.0.13113456 cmake;3.31.6"
 
       - name: Cache Gradle & CMake dependencies
         uses: actions/cache@v4
@@ -43,6 +39,12 @@ jobs:
 
       - name: Make gradlew executable
         run: chmod +x ./gradlew
+
+      - name: Ensure debug.keystore exists for CI signing
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
 
       - name: Run Unit Tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace
