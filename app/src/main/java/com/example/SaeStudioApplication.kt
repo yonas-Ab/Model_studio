@@ -12,6 +12,7 @@ import com.example.security.ApiKeyManager
 import com.example.server.SaeHttpServer
 import com.example.service.SaeRuntimeService
 import com.sae.llama.LlamaEngine
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -19,7 +20,8 @@ import kotlinx.coroutines.launch
 
 class SaeStudioApplication : Application() {
 
-    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val appExceptionHandler = CoroutineExceptionHandler { _, _ -> }
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + appExceptionHandler)
 
     lateinit var database: SaeDatabase
         private set
@@ -44,7 +46,7 @@ class SaeStudioApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        SaeRuntimeService.ensureChannels(this)
+        runCatching { SaeRuntimeService.ensureChannels(this) }
 
         database = SaeDatabase.getInstance(this)
         repository = SaeRepository(database)
@@ -58,13 +60,15 @@ class SaeStudioApplication : Application() {
         httpServer = SaeHttpServer(coordinator, repository, prefsStore, apiKeyManager)
 
         appScope.launch {
-            repository.verifyModelFilesOnDisk()
-            coordinator.refreshSystemDiagnostics()
+            runCatching { repository.verifyModelFilesOnDisk() }
+            runCatching { coordinator.refreshSystemDiagnostics() }
             // Mark any previously interrupted DOWNLOADING records as PAUSED so user can resume cleanly
-            val downloads = repository.getAllDownloadsOnce()
-            for (dl in downloads) {
-                if (dl.status == "DOWNLOADING" || dl.status == "QUEUED") {
-                    repository.upsertDownload(dl.copy(status = "PAUSED"))
+            runCatching {
+                val downloads = repository.getAllDownloadsOnce()
+                for (dl in downloads) {
+                    if (dl.status == "DOWNLOADING" || dl.status == "QUEUED") {
+                        repository.upsertDownload(dl.copy(status = "PAUSED"))
+                    }
                 }
             }
         }

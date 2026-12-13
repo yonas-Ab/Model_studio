@@ -34,8 +34,8 @@ class ApiKeyManager(context: Context) {
     val status: StateFlow<ApiKeyStatus> = _status.asStateFlow()
 
     init {
-        ensureActiveKeyExistsIfNeverRevoked()
-        refreshStatus()
+        runCatching { ensureActiveKeyExistsIfNeverRevoked() }
+        runCatching { refreshStatus() }
     }
 
     @Synchronized
@@ -43,15 +43,27 @@ class ApiKeyManager(context: Context) {
         val revoked = prefs.getBoolean(KEY_REVOKED, false)
         val hasEncrypted = prefs.contains(KEY_CIPHERTEXT) && prefs.contains(KEY_IV)
         if (!revoked && !hasEncrypted) {
-            generateAndStoreNewKeyLocked()
+            runCatching { generateAndStoreNewKeyLocked() }
         }
     }
 
     @Synchronized
     fun regenerateKey(): String {
-        val newKey = generateAndStoreNewKeyLocked()
-        refreshStatus()
-        return newKey
+        return try {
+            val newKey = generateAndStoreNewKeyLocked()
+            refreshStatus()
+            newKey
+        } catch (_: Throwable) {
+            // If existing AndroidKeyStore alias was invalidated by OS/lockscreen change, purge and retry once
+            runCatching {
+                if (!isRobolectricTestEnv) {
+                    KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }.deleteEntry(KEY_ALIAS)
+                }
+            }
+            val retried = generateAndStoreNewKeyLocked()
+            refreshStatus()
+            retried
+        }
     }
 
     @Synchronized

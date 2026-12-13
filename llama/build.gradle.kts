@@ -20,7 +20,7 @@ android {
             cmake {
                 arguments += listOf(
                     "-DCMAKE_BUILD_TYPE=Release",
-                    "-DBUILD_SHARED_LIBS=ON",
+                    "-DBUILD_SHARED_LIBS=OFF",
                     "-DLLAMA_BUILD_APP=OFF",
                     "-DLLAMA_BUILD_TESTS=OFF",
                     "-DLLAMA_BUILD_TOOLS=OFF",
@@ -30,8 +30,10 @@ android {
                     "-DLLAMA_OPENSSL=OFF",
                     "-DLLAMA_SUBPROCESS=OFF",
                     "-DGGML_NATIVE=OFF",
-                    "-DGGML_BACKEND_DL=ON",
-                    "-DGGML_CPU_ALL_VARIANTS=ON",
+                    "-DGGML_BACKEND_DL=OFF",
+                    "-DGGML_CPU_ALL_VARIANTS=OFF",
+                    "-DGGML_CPU_ARM_ARCH=armv8-a",
+                    "-DGGML_OPENMP=OFF",
                     "-DGGML_LLAMAFILE=OFF"
                 )
             }

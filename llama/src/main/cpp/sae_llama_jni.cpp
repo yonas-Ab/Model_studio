@@ -188,10 +188,14 @@ Java_com_sae_llama_LlamaNative_nativeInit(JNIEnv * env, jobject /*thiz*/, jstrin
     }
     llama_log_set(sae_android_log_callback, nullptr);
     const std::string nativeLibDir = jstring_to_std(env, jNativeLibDir);
+#ifdef GGML_USE_BACKEND_DL
     if (!nativeLibDir.empty()) {
         SAE_LOGI("Loading ggml backends from: %s", nativeLibDir.c_str());
         ggml_backend_load_all_from_path(nativeLibDir.c_str());
     }
+#else
+    (void) nativeLibDir;
+#endif
     llama_backend_init();
     SAE_LOGI("llama_backend_init complete. Backends: %s", get_loaded_backends_summary().c_str());
 }

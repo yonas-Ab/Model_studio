@@ -10,8 +10,9 @@ if(DEFINED ANDROID_ABI)
     message(STATUS "Sae Model Studio target ABI: ${ANDROID_ABI}")
     if(ANDROID_ABI STREQUAL "arm64-v8a")
         set(GGML_SYSTEM_ARCH "ARM" CACHE STRING "" FORCE)
+        set(GGML_CPU_ARM_ARCH "armv8-a" CACHE STRING "" FORCE)
         set(GGML_CPU_KLEIDIAI ON CACHE BOOL "" FORCE)
-        set(GGML_OPENMP ON CACHE BOOL "" FORCE)
+        set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
     elseif(ANDROID_ABI STREQUAL "x86_64")
         set(GGML_SYSTEM_ARCH "x86" CACHE STRING "" FORCE)
         set(GGML_CPU_KLEIDIAI OFF CACHE BOOL "" FORCE)
@@ -63,4 +64,9 @@ target_link_libraries(sae_llama
     llama-common
     android
     log
+)
+
+target_link_options(sae_llama PRIVATE
+    -Wl,--gc-sections
+    -Wl,--strip-all
 )
