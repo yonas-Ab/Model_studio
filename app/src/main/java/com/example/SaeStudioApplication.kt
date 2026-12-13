@@ -49,12 +49,12 @@ class SaeStudioApplication : Application() {
         runCatching { SaeRuntimeService.ensureChannels(this) }
 
         database = SaeDatabase.getInstance(this)
-        repository = SaeRepository(database)
+        repository = SaeRepository(database, this)
         prefsStore = AppPreferencesStore(this)
         apiKeyManager = ApiKeyManager(this)
         resourceMonitor = DeviceResourceMonitor(this)
         llamaEngine = LlamaEngine(this)
-        coordinator = InferenceCoordinator(llamaEngine, repository, prefsStore, resourceMonitor)
+        coordinator = InferenceCoordinator(this, llamaEngine, repository, prefsStore, resourceMonitor)
         modelImporter = ModelImporter(this, repository)
         downloadManager = ModelDownloadManager(this, repository)
         httpServer = SaeHttpServer(coordinator, repository, prefsStore, apiKeyManager)

@@ -1,9 +1,17 @@
 package com.example.data.db
 
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import com.example.engine.ModelFileAccess
 import kotlinx.coroutines.flow.Flow
 import java.io.File
 
-class SaeRepository(private val db: SaeDatabase) {
+class SaeRepository(
+    private val db: SaeDatabase,
+    context: Context
+) {
+    private val appContext = context.applicationContext
     private val modelDao = db.modelDao()
     private val loraDao = db.loraDao()
     private val presetDao = db.presetDao()
@@ -24,7 +32,7 @@ class SaeRepository(private val db: SaeDatabase) {
     suspend fun verifyModelFilesOnDisk() {
         val models = modelDao.getAllOnce()
         for (model in models) {
-            val exists = File(model.filePath).let { it.exists() && it.length() > 0L }
+            val exists = ModelFileAccess.isAccessible(appContext, model.filePath)
             val desiredStatus = if (exists) "READY" else "MISSING_FILE"
             if (model.status != desiredStatus && model.status != "INVALID") {
                 modelDao.updateStatus(model.id, desiredStatus)
@@ -41,8 +49,12 @@ class SaeRepository(private val db: SaeDatabase) {
     suspend fun markModelUsed(id: String) = modelDao.markUsed(id)
 
     suspend fun deleteModelAndFile(model: ModelEntity) {
-        runCatching { File(model.filePath).delete() }
         modelDao.deleteById(model.id)
+        if (ModelFileAccess.isContentUri(model.filePath)) {
+            releaseUriPermissionIfUnused(model.filePath)
+        } else {
+            runCatching { File(model.filePath).delete() }
+        }
     }
 
     suspend fun getAllLorasOnce(): List<LoraAdapterEntity> = loraDao.getAllOnce()
@@ -52,8 +64,25 @@ class SaeRepository(private val db: SaeDatabase) {
     suspend fun setLoraAssociatedModel(id: String, modelId: String?) = loraDao.setAssociatedModel(id, modelId)
 
     suspend fun deleteLoraAndFile(adapter: LoraAdapterEntity) {
-        runCatching { File(adapter.filePath).delete() }
         loraDao.deleteById(adapter.id)
+        if (ModelFileAccess.isContentUri(adapter.filePath)) {
+            releaseUriPermissionIfUnused(adapter.filePath)
+        } else {
+            runCatching { File(adapter.filePath).delete() }
+        }
+    }
+
+    private suspend fun releaseUriPermissionIfUnused(uriString: String) {
+        val stillUsedByModel = modelDao.getAllOnce().any { it.filePath == uriString }
+        val stillUsedByLora = loraDao.getAllOnce().any { it.filePath == uriString }
+        if (!stillUsedByModel && !stillUsedByLora) {
+            runCatching {
+                appContext.contentResolver.releasePersistableUriPermission(
+                    Uri.parse(uriString),
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+        }
     }
 
     suspend fun upsertPreset(preset: ModelConfigPresetEntity) = presetDao.upsert(preset)
@@ -62,6 +91,7 @@ class SaeRepository(private val db: SaeDatabase) {
     suspend fun getConversation(id: String): ConversationEntity? = conversationDao.getById(id)
     suspend fun upsertConversation(conversation: ConversationEntity) = conversationDao.upsert(conversation)
     suspend fun renameConversation(id: String, title: String) = conversationDao.rename(id, title)
+    suspend fun touchConversation(id: String) = conversationDao.touchUpdatedAt(id)
     suspend fun deleteConversation(id: String) = conversationDao.deleteById(id)
 
     fun observeMessages(conversationId: String): Flow<List<MessageEntity>> =

@@ -146,4 +146,89 @@ class SaeCoreComponentsTest {
         assertTrue(defaults.apiAuthEnabled)
         assertTrue(defaults.lowMemGuardEnabled)
     }
+
+    @Test
+    fun `updating or touching conversation preserves all chat messages`() = kotlinx.coroutines.test.runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(
+            context,
+            com.example.data.db.SaeDatabase::class.java
+        ).allowMainThreadQueries().build()
+        try {
+            val repo = com.example.data.db.SaeRepository(db, context)
+            val conv = com.example.data.db.ConversationEntity(
+                id = "conv-1",
+                title = "New Chat"
+            )
+            repo.upsertConversation(conv)
+
+            val userMsg = com.example.data.db.MessageEntity(
+                id = "msg-user-1",
+                conversationId = conv.id,
+                role = "user",
+                content = "Hello local model"
+            )
+            repo.upsertMessage(userMsg)
+            repo.renameConversation(conv.id, "Hello local model")
+
+            val assistantMsg = com.example.data.db.MessageEntity(
+                id = "msg-assistant-1",
+                conversationId = conv.id,
+                role = "assistant",
+                content = "Hello! Running locally on your device.",
+                generatedTokens = 7
+            )
+            repo.upsertMessage(assistantMsg)
+
+            // Both operations previously wiped messages via INSERT OR REPLACE + ON DELETE CASCADE
+            repo.touchConversation(conv.id)
+            repo.upsertConversation(conv.copy(temperature = 0.5f, updatedAt = System.currentTimeMillis()))
+
+            val persisted = repo.getMessagesOnce(conv.id)
+            assertEquals(2, persisted.size)
+            assertEquals("Hello local model", persisted[0].content)
+            assertEquals("Hello! Running locally on your device.", persisted[1].content)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `model importer stores pointer without duplicating file into app storage`() = kotlinx.coroutines.test.runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(
+            context,
+            com.example.data.db.SaeDatabase::class.java
+        ).allowMainThreadQueries().build()
+        val tempDir = java.io.File(context.cacheDir, "pointer_test").apply { mkdirs() }
+        val ggufFile = java.io.File(tempDir, "tiny-qwen-q4_k_m.gguf")
+        try {
+            // Minimal valid GGUF v3 header (magic + version=3 + tensorCount=0 + kvCount=0 + padding)
+            val buf = java.nio.ByteBuffer.allocate(64).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            buf.putInt(0x46554747) // GGUF
+            buf.putInt(3)          // version 3
+            buf.putLong(0L)        // tensor count
+            buf.putLong(0L)        // kv count
+            ggufFile.writeBytes(buf.array())
+
+            val repo = com.example.data.db.SaeRepository(db, context)
+            val importer = com.example.engine.ModelImporter(context, repo)
+            val modelsDirBefore = java.io.File(context.filesDir, "models").listFiles()?.size ?: 0
+
+            val result = importer.importGgufFromUri(android.net.Uri.fromFile(ggufFile))
+            assertTrue(result is com.example.engine.ImportResult.ModelImported)
+            val imported = (result as com.example.engine.ImportResult.ModelImported).model
+            assertEquals("SAF_POINTER", imported.sourceType)
+            assertEquals(android.net.Uri.fromFile(ggufFile).toString(), imported.filePath)
+            assertEquals(64L, imported.sizeBytes)
+
+            val modelsDirAfter = java.io.File(context.filesDir, "models").listFiles()?.size ?: 0
+            assertEquals(modelsDirBefore, modelsDirAfter)
+            assertTrue(com.example.engine.ModelFileAccess.isContentUri("content://com.android.providers.downloads/document/42"))
+        } finally {
+            ggufFile.delete()
+            tempDir.deleteRecursively()
+            db.close()
+        }
+    }
 }

@@ -320,6 +320,9 @@ private fun LoraAdapterCard(
                         MonoTag(adapter.architecture)
                         MonoTag(adapter.adapterType)
                         MonoTag(DeviceResourceMonitor.formatBytes(adapter.sizeBytes))
+                        if (adapter.filePath.startsWith("content://", ignoreCase = true)) {
+                            MonoTag("LINKED")
+                        }
                     }
                 }
                 Switch(

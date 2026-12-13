@@ -1,5 +1,6 @@
 package com.example.engine
 
+import android.content.Context
 import com.example.data.db.LoraAdapterEntity
 import com.example.data.db.ModelEntity
 import com.example.data.db.SaeRepository
@@ -16,7 +17,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import java.io.File
 import kotlin.math.sqrt
 
 enum class ModelLoadPhase {
@@ -53,6 +53,7 @@ sealed class LoadModelOutcome {
 }
 
 class InferenceCoordinator(
+    private val appContext: Context,
     private val llamaEngine: LlamaEngine,
     private val repository: SaeRepository,
     private val prefsStore: AppPreferencesStore,
@@ -84,9 +85,8 @@ class InferenceCoordinator(
         if (model.isEmbedding) {
             return@withLock LoadModelOutcome.Failed("Selected model is an embedding model. Load it in Embeddings instead.")
         }
-        val file = File(model.filePath)
-        if (!file.exists() || file.length() == 0L) {
-            return@withLock LoadModelOutcome.Failed("Model file missing on disk: ${model.fileName}")
+        if (!ModelFileAccess.isAccessible(appContext, model.filePath)) {
+            return@withLock LoadModelOutcome.Failed("Model file missing or pointer access expired: ${model.fileName}")
         }
 
         val prefs = prefsStore.current()
@@ -340,9 +340,8 @@ class InferenceCoordinator(
         model: ModelEntity,
         pooling: LlamaPoolingType? = null
     ): Result<Unit> = embMutex.withLock {
-        val file = File(model.filePath)
-        if (!file.exists() || file.length() == 0L) {
-            return@withLock Result.failure(IllegalStateException("Embedding model file missing: ${model.fileName}"))
+        if (!ModelFileAccess.isAccessible(appContext, model.filePath)) {
+            return@withLock Result.failure(IllegalStateException("Embedding model file missing or pointer access expired: ${model.fileName}"))
         }
 
         val prefs = prefsStore.current()

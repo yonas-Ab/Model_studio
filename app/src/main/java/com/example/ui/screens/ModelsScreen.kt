@@ -301,10 +301,19 @@ fun ModelsScreen(
     }
 
     deletingModel?.let { model ->
+        val isPointer = model.sourceType == "SAF_POINTER" || model.filePath.startsWith("content://", ignoreCase = true)
         AlertDialog(
             onDismissRequest = { deletingModel = null },
-            title = { Text("Delete Model") },
-            text = { Text("Delete '${model.name}' (${DeviceResourceMonitor.formatBytes(model.sizeBytes)}) from app storage? This cannot be undone.") },
+            title = { Text(if (isPointer) "Remove Model Pointer" else "Delete Model") },
+            text = {
+                Text(
+                    if (isPointer) {
+                        "Remove '${model.name}' pointer from Sae Model Studio? Your original GGUF file on device storage will not be deleted."
+                    } else {
+                        "Delete '${model.name}' (${DeviceResourceMonitor.formatBytes(model.sizeBytes)}) from app storage? This cannot be undone."
+                    }
+                )
+            },
             confirmButton = {
                 Button(
                     onClick = {
@@ -312,7 +321,7 @@ fun ModelsScreen(
                         deletingModel = null
                     },
                     modifier = Modifier.testTag("confirm_delete_model_button")
-                ) { Text("Delete") }
+                ) { Text(if (isPointer) "Remove" else "Delete") }
             },
             dismissButton = {
                 OutlinedButton(onClick = { deletingModel = null }) { Text("Cancel") }
@@ -384,6 +393,9 @@ private fun ModelLibraryCard(
                 MonoTag(model.quantization)
                 MonoTag(DeviceResourceMonitor.formatBytes(model.sizeBytes))
                 if (model.contextLength > 0) MonoTag("train ${model.contextLength}")
+                if (model.sourceType == "SAF_POINTER" || model.filePath.startsWith("content://", ignoreCase = true)) {
+                    MonoTag("LINKED", contentColor = CyanPrimary)
+                }
                 if (model.isEmbedding) MonoTag("EMBEDDING", contentColor = VioletSecondary)
             }
 

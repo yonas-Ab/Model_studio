@@ -638,7 +638,6 @@ class SaeViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val finalText = streamBuf.toString().trim()
-        _streamingAssistantText.value = ""
 
         if (finalText.isNotEmpty() || res.success) {
             val assistantMsg = MessageEntity(
@@ -654,8 +653,10 @@ class SaeViewModel(application: Application) : AndroidViewModel(application) {
                 adapterSummary = runtimeStatus.value.activeLoraSummary
             )
             repo.upsertMessage(assistantMsg)
-            repo.upsertConversation(conv.copy(updatedAt = System.currentTimeMillis()))
+            repo.touchConversation(conversationId)
+            _streamingAssistantText.value = ""
         } else {
+            _streamingAssistantText.value = ""
             _bannerMessage.value = res.error.ifBlank { "Generation failed" }
         }
     }

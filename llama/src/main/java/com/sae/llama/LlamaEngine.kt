@@ -1,6 +1,8 @@
 package com.sae.llama
 
 import android.content.Context
+import android.net.Uri
+import android.os.ParcelFileDescriptor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -142,10 +144,23 @@ object LlamaNative {
         chatTemplateOverride: String
     ): Array<String>
 
+    external fun nativeLoadModelFd(
+        fd: Int,
+        displayPath: String,
+        nCtx: Int,
+        nBatch: Int,
+        nUbatch: Int,
+        nThreads: Int,
+        loadMode: Int,
+        flashAttn: Int,
+        chatTemplateOverride: String
+    ): Array<String>
+
     external fun nativeUnloadModel()
 
     external fun nativeApplyLoraAdapters(
         paths: Array<String>,
+        fds: IntArray,
         scales: FloatArray
     ): Array<String>
 
@@ -170,6 +185,15 @@ object LlamaNative {
 
     external fun nativeLoadEmbeddingModel(
         path: String,
+        nCtx: Int,
+        nThreads: Int,
+        poolingType: Int,
+        loadMode: Int
+    ): Array<String>
+
+    external fun nativeLoadEmbeddingModelFd(
+        fd: Int,
+        displayPath: String,
         nCtx: Int,
         nThreads: Int,
         poolingType: Int,
@@ -222,16 +246,39 @@ class LlamaEngine(private val appContext: Context) {
                 error = LlamaNative.loadError ?: "Native engine unavailable"
             )
         }
-        val res = LlamaNative.nativeLoadModel(
-            path = path,
-            nCtx = nCtx,
-            nBatch = nBatch,
-            nUbatch = nUbatch,
-            nThreads = nThreads,
-            loadMode = loadMode.nativeCode,
-            flashAttn = flashAttn.nativeCode,
-            chatTemplateOverride = chatTemplateOverride
-        )
+        val res = if (path.startsWith("content://", ignoreCase = true)) {
+            val pfd = runCatching {
+                appContext.contentResolver.openFileDescriptor(Uri.parse(path), "r")
+            }.getOrNull()
+                ?: return@withContext NativeModelLoadResult(
+                    success = false,
+                    error = "Cannot open model file pointer ($path). Re-import the GGUF file if access expired."
+                )
+            pfd.use { descriptor ->
+                LlamaNative.nativeLoadModelFd(
+                    fd = descriptor.fd,
+                    displayPath = path,
+                    nCtx = nCtx,
+                    nBatch = nBatch,
+                    nUbatch = nUbatch,
+                    nThreads = nThreads,
+                    loadMode = loadMode.nativeCode,
+                    flashAttn = flashAttn.nativeCode,
+                    chatTemplateOverride = chatTemplateOverride
+                )
+            }
+        } else {
+            LlamaNative.nativeLoadModel(
+                path = path,
+                nCtx = nCtx,
+                nBatch = nBatch,
+                nUbatch = nUbatch,
+                nThreads = nThreads,
+                loadMode = loadMode.nativeCode,
+                flashAttn = flashAttn.nativeCode,
+                chatTemplateOverride = chatTemplateOverride
+            )
+        }
         if (res.getOrNull(0) != "OK") {
             return@withContext NativeModelLoadResult(
                 success = false,
@@ -269,7 +316,27 @@ class LlamaEngine(private val appContext: Context) {
             }
             val paths = adapters.map { it.first }.toTypedArray()
             val scales = adapters.map { it.second }.toFloatArray()
-            val res = LlamaNative.nativeApplyLoraAdapters(paths, scales)
+            val openedPfds = mutableListOf<ParcelFileDescriptor>()
+            val res = try {
+                val fds = IntArray(adapters.size) { idx ->
+                    val p = adapters[idx].first
+                    if (p.startsWith("content://", ignoreCase = true)) {
+                        val pfd = runCatching {
+                            appContext.contentResolver.openFileDescriptor(Uri.parse(p), "r")
+                        }.getOrNull() ?: return@withContext NativeLoraApplyResult(
+                            success = false,
+                            error = "Cannot open LoRA file pointer: $p"
+                        )
+                        openedPfds.add(pfd)
+                        pfd.fd
+                    } else {
+                        -1
+                    }
+                }
+                LlamaNative.nativeApplyLoraAdapters(paths, fds, scales)
+            } finally {
+                openedPfds.forEach { runCatching { it.close() } }
+            }
             if (res.getOrNull(0) != "OK") {
                 return@withContext NativeLoraApplyResult(
                     success = false,
@@ -372,13 +439,33 @@ class LlamaEngine(private val appContext: Context) {
                 error = LlamaNative.loadError ?: "Native engine unavailable"
             )
         }
-        val res = LlamaNative.nativeLoadEmbeddingModel(
-            path = path,
-            nCtx = nCtx,
-            nThreads = nThreads,
-            poolingType = poolingType.nativeCode,
-            loadMode = loadMode.nativeCode
-        )
+        val res = if (path.startsWith("content://", ignoreCase = true)) {
+            val pfd = runCatching {
+                appContext.contentResolver.openFileDescriptor(Uri.parse(path), "r")
+            }.getOrNull()
+                ?: return@withContext NativeEmbeddingLoadResult(
+                    success = false,
+                    error = "Cannot open embedding model pointer ($path). Re-import the GGUF file if access expired."
+                )
+            pfd.use { descriptor ->
+                LlamaNative.nativeLoadEmbeddingModelFd(
+                    fd = descriptor.fd,
+                    displayPath = path,
+                    nCtx = nCtx,
+                    nThreads = nThreads,
+                    poolingType = poolingType.nativeCode,
+                    loadMode = loadMode.nativeCode
+                )
+            }
+        } else {
+            LlamaNative.nativeLoadEmbeddingModel(
+                path = path,
+                nCtx = nCtx,
+                nThreads = nThreads,
+                poolingType = poolingType.nativeCode,
+                loadMode = loadMode.nativeCode
+            )
+        }
         if (res.getOrNull(0) != "OK") {
             return@withContext NativeEmbeddingLoadResult(
                 success = false,

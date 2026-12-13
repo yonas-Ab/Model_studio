@@ -1,16 +1,17 @@
 package com.example.engine
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
-import android.os.StatFs
 import android.provider.OpenableColumns
+import android.system.Os
+import android.system.OsConstants
 import com.example.data.db.LoraAdapterEntity
 import com.example.data.db.ModelEntity
 import com.example.data.db.SaeRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.File
-import java.io.FileOutputStream
+import java.io.BufferedInputStream
 import java.util.UUID
 
 sealed class ImportResult {
@@ -23,105 +24,119 @@ class ModelImporter(
     private val context: Context,
     private val repository: SaeRepository
 ) {
-    val modelsDir: File = File(context.filesDir, "models").apply { mkdirs() }
-    val lorasDir: File = File(context.filesDir, "loras").apply { mkdirs() }
-
     suspend fun importGgufFromUri(
         uri: Uri,
         forceAsLora: Boolean = false,
         forceAsEmbedding: Boolean? = null,
         onProgress: (Float) -> Unit = {}
     ): ImportResult = withContext(Dispatchers.IO) {
-        val (displayName, reportedSize) = queryUriMeta(uri)
-        val safeFileName = sanitizeFileName(displayName ?: "model_${System.currentTimeMillis()}.gguf")
+        onProgress(0.15f)
 
-        if (!safeFileName.endsWith(".gguf", ignoreCase = true)) {
-            return@withContext ImportResult.Failed("Only GGUF files (.gguf) are supported in this release.")
-        }
-
-        val availBytes = StatFs(context.filesDir.absolutePath).availableBytes
-        val safetyBuffer = 64L * 1024L * 1024L
-        if (reportedSize > 0L && availBytes < reportedSize + safetyBuffer) {
-            return@withContext ImportResult.Failed(
-                "Insufficient storage: need ${DeviceResourceMonitor.formatBytes(reportedSize + safetyBuffer)}, " +
-                    "only ${DeviceResourceMonitor.formatBytes(availBytes)} available."
+        // Request persistent read access so the pointer remains valid across app restarts/reboots.
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
             )
         }
 
-        val targetDir = if (forceAsLora) lorasDir else modelsDir
-        val uniqueName = "${UUID.randomUUID().toString().take(8)}_$safeFileName"
-        val destFile = File(targetDir, uniqueName)
+        val (displayName, reportedSize) = queryUriMeta(uri)
+        val fallbackName = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null }
+        val rawName = displayName ?: fallbackName ?: "model_${System.currentTimeMillis()}.gguf"
+        val safeFileName = sanitizeFileName(rawName)
 
-        try {
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(destFile).use { output ->
-                    val buffer = ByteArray(64 * 1024)
-                    var copied = 0L
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read <= 0) break
-                        output.write(buffer, 0, read)
-                        copied += read
-                        if (reportedSize > 0L) {
-                            onProgress((copied.toFloat() / reportedSize.toFloat()).coerceIn(0f, 1f))
-                        }
-                    }
-                    output.flush()
-                }
-            } ?: return@withContext ImportResult.Failed("Unable to open selected document stream.")
-        } catch (t: Throwable) {
-            destFile.delete()
-            return@withContext ImportResult.Failed("Import failed: ${t.message ?: "I/O error"}")
+        if (displayName != null && !safeFileName.endsWith(".gguf", ignoreCase = true)) {
+            return@withContext ImportResult.Failed("Only GGUF files (.gguf) are supported in this release.")
         }
 
-        val inspection = GgufMetadataParser.inspectFile(destFile)
+        // Verify the document provider supplies a seekable local file descriptor for zero-copy mmap.
+        val fdSizeBytes = try {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                val seekSize = runCatching {
+                    val end = Os.lseek(pfd.fileDescriptor, 0L, OsConstants.SEEK_END)
+                    Os.lseek(pfd.fileDescriptor, 0L, OsConstants.SEEK_SET)
+                    end
+                }.getOrElse { -1L }
+                when {
+                    seekSize >= 24L -> seekSize
+                    pfd.statSize >= 24L -> pfd.statSize
+                    seekSize == -1L -> return@withContext ImportResult.Failed(
+                        "Selected file is not directly seekable (cloud/virtual stream). Download it to device storage first."
+                    )
+                    else -> seekSize
+                }
+            } ?: return@withContext ImportResult.Failed("Unable to open selected document descriptor.")
+        } catch (t: Throwable) {
+            return@withContext ImportResult.Failed("Pointer access failed: ${t.message ?: "permission error"}")
+        }
+
+        val resolvedSize = when {
+            fdSizeBytes > 0L -> fdSizeBytes
+            reportedSize > 0L -> reportedSize
+            else -> 0L
+        }
+
+        onProgress(0.55f)
+
+        val inspection = try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                GgufMetadataParser.inspectStream(
+                    input = BufferedInputStream(input, 65536),
+                    fileName = safeFileName,
+                    fileSizeBytes = resolvedSize
+                )
+            } ?: return@withContext ImportResult.Failed("Unable to open selected document stream.")
+        } catch (t: Throwable) {
+            return@withContext ImportResult.Failed("Failed to read GGUF metadata: ${t.message ?: "I/O error"}")
+        }
+
         if (!inspection.isValidGguf) {
-            destFile.delete()
             return@withContext ImportResult.Failed("Invalid or incomplete GGUF file: ${inspection.error}")
         }
 
-        // If user picked a LoRA from the model screen or vice versa, route intelligently
+        onProgress(0.85f)
+        val pointerPath = uri.toString()
+
         if (forceAsLora || inspection.isLoraAdapter) {
-            val finalFile = if (destFile.parentFile != lorasDir) {
-                val moved = File(lorasDir, destFile.name)
-                if (destFile.renameTo(moved)) moved else destFile
-            } else {
-                destFile
-            }
             val models = repository.getAllModelsOnce()
             val matchingBase = models.firstOrNull {
                 !it.isEmbedding &&
                     inspection.architecture != "unknown" &&
                     it.architecture.equals(inspection.architecture, ignoreCase = true)
             }
+            val existingLora = repository.getAllLorasOnce().firstOrNull { it.filePath == pointerPath }
             val adapter = LoraAdapterEntity(
+                id = existingLora?.id ?: UUID.randomUUID().toString(),
                 name = inspection.modelName,
                 fileName = safeFileName,
-                filePath = finalFile.absolutePath,
-                sizeBytes = finalFile.length(),
+                filePath = pointerPath,
+                sizeBytes = resolvedSize,
                 architecture = inspection.architecture,
                 adapterType = inspection.adapterType.ifBlank { "lora" },
-                associatedBaseModelId = matchingBase?.id,
-                enabled = false,
-                scale = 1.0f,
+                associatedBaseModelId = existingLora?.associatedBaseModelId ?: matchingBase?.id,
+                enabled = existingLora?.enabled ?: false,
+                scale = existingLora?.scale ?: 1.0f,
                 isCompatibleFormat = inspection.isLoraAdapter || inspection.adapterType.equals("lora", true),
                 compatibilityNote = if (inspection.isLoraAdapter) {
-                    "GGUF LoRA adapter (${inspection.architecture}). Verified on base model load."
+                    "Linked GGUF LoRA (${inspection.architecture}). Verified on base model load."
                 } else {
-                    "GGUF imported as LoRA; verify base model architecture compatibility."
+                    "Linked as LoRA; verify base model architecture compatibility."
                 }
             )
             repository.upsertLora(adapter)
+            onProgress(1.0f)
             return@withContext ImportResult.LoraImported(adapter)
         }
 
         val isEmb = forceAsEmbedding ?: inspection.isLikelyEmbedding
-        val category = if (isEmb) "Embedding" else "General"
+        val existingModel = repository.getAllModelsOnce().firstOrNull { it.filePath == pointerPath }
+        val category = existingModel?.category ?: if (isEmb) "Embedding" else "General"
         val model = ModelEntity(
+            id = existingModel?.id ?: UUID.randomUUID().toString(),
             name = inspection.modelName,
             fileName = safeFileName,
-            filePath = destFile.absolutePath,
-            sizeBytes = destFile.length(),
+            filePath = pointerPath,
+            sizeBytes = resolvedSize,
             category = category,
             isEmbedding = isEmb,
             architecture = inspection.architecture,
@@ -132,9 +147,11 @@ class ModelImporter(
             chatTemplatePresent = inspection.hasChatTemplate,
             chatTemplatePreview = inspection.chatTemplatePreview,
             status = "READY",
-            sourceType = "SAF_IMPORT"
+            sourceType = "SAF_POINTER",
+            lastUsedAt = existingModel?.lastUsedAt ?: 0L
         )
         repository.upsertModel(model)
+        onProgress(1.0f)
         ImportResult.ModelImported(model)
     }
 

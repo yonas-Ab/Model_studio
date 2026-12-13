@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -177,64 +178,42 @@ bool ends_with(const std::string & value, const std::string & suffix) {
     return std::equal(suffix.rbegin(), suffix.rend(), value.rbegin());
 }
 
-} // namespace
-
-extern "C" {
-
-JNIEXPORT void JNICALL
-Java_com_sae_llama_LlamaNative_nativeInit(JNIEnv * env, jobject /*thiz*/, jstring jNativeLibDir) {
-    if (g_backend_initialized.exchange(true)) {
-        return;
+llama_model * load_model_from_path_or_fd(const std::string & path, int fd, const llama_model_params & mparams) {
+    if (fd >= 0) {
+        int dupFd = dup(fd);
+        if (dupFd < 0) {
+            SAE_LOGE("dup(%d) failed: %s", fd, strerror(errno));
+            return nullptr;
+        }
+        FILE * fp = fdopen(dupFd, "rb");
+        if (!fp) {
+            SAE_LOGE("fdopen(%d) failed: %s", dupFd, strerror(errno));
+            close(dupFd);
+            return nullptr;
+        }
+        std::rewind(fp);
+        llama_model * model = llama_model_load_from_file_ptr(fp, mparams);
+        std::fclose(fp);
+        return model;
     }
-    llama_log_set(sae_android_log_callback, nullptr);
-    const std::string nativeLibDir = jstring_to_std(env, jNativeLibDir);
-#ifdef GGML_USE_BACKEND_DL
-    if (!nativeLibDir.empty()) {
-        SAE_LOGI("Loading ggml backends from: %s", nativeLibDir.c_str());
-        ggml_backend_load_all_from_path(nativeLibDir.c_str());
-    }
-#else
-    (void) nativeLibDir;
-#endif
-    llama_backend_init();
-    SAE_LOGI("llama_backend_init complete. Backends: %s", get_loaded_backends_summary().c_str());
+    return llama_model_load_from_file(path.c_str(), mparams);
 }
 
-JNIEXPORT jstring JNICALL
-Java_com_sae_llama_LlamaNative_nativeGetSystemInfo(JNIEnv * env, jobject /*thiz*/) {
-    const char * info = llama_print_system_info();
-    std::string result = info ? info : "";
-    result += "\nLoaded Backends: " + get_loaded_backends_summary();
-#ifdef GGML_USE_KLEIDIAI
-    result += "\nKleidiAI: Enabled";
-#endif
-    return env->NewStringUTF(result.c_str());
-}
-
-JNIEXPORT jstring JNICALL
-Java_com_sae_llama_LlamaNative_nativeGetLoadedBackends(JNIEnv * env, jobject /*thiz*/) {
-    return env->NewStringUTF(get_loaded_backends_summary().c_str());
-}
-
-JNIEXPORT jobjectArray JNICALL
-Java_com_sae_llama_LlamaNative_nativeLoadModel(
+jobjectArray load_chat_model_common(
         JNIEnv * env,
-        jobject /*thiz*/,
-        jstring jPath,
+        const std::string & path,
+        int fd,
         jint nCtx,
         jint nBatch,
         jint nUbatch,
         jint nThreads,
         jint loadMode,
         jint flashAttn,
-        jstring jChatTemplateOverride) {
+        const std::string & tmplOverride) {
     std::lock_guard<std::mutex> lock(g_chat_mutex);
     unload_chat_model_locked();
 
-    const std::string path = jstring_to_std(env, jPath);
-    const std::string tmplOverride = jstring_to_std(env, jChatTemplateOverride);
-
-    if (path.empty()) {
+    if (fd < 0 && path.empty()) {
         return make_string_array(env, {"ERR", "Model file path is empty."});
     }
 
@@ -242,10 +221,10 @@ Java_com_sae_llama_LlamaNative_nativeLoadModel(
     mparams.n_gpu_layers = 0; // CPU-first for Unisoc T606 / Mali-G57 stability
     mparams.load_mode = map_load_mode(loadMode);
 
-    SAE_LOGI("Loading model: %s (loadMode=%d)", path.c_str(), loadMode);
-    llama_model * model = llama_model_load_from_file(path.c_str(), mparams);
+    SAE_LOGI("Loading model: %s (fd=%d, loadMode=%d)", path.c_str(), fd, loadMode);
+    llama_model * model = load_model_from_path_or_fd(path, fd, mparams);
     if (!model) {
-        return make_string_array(env, {"ERR", "Failed to load GGUF model. Verify file integrity and available RAM."});
+        return make_string_array(env, {"ERR", "Failed to load GGUF model. Verify file access, integrity, and available RAM."});
     }
 
     const int safeBatch = std::max(32, std::min(1024, static_cast<int>(nBatch)));
@@ -302,6 +281,150 @@ Java_com_sae_llama_LlamaNative_nativeLoadModel(
     });
 }
 
+jobjectArray load_embedding_model_common(
+        JNIEnv * env,
+        const std::string & path,
+        int fd,
+        jint nCtx,
+        jint nThreads,
+        jint poolingType,
+        jint loadMode) {
+    std::lock_guard<std::mutex> lock(g_emb_mutex);
+    unload_embedding_model_locked();
+
+    if (fd < 0 && path.empty()) {
+        return make_string_array(env, {"ERR", "Embedding model path is empty."});
+    }
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = 0;
+    mparams.load_mode = map_load_mode(loadMode);
+
+    llama_model * model = load_model_from_path_or_fd(path, fd, mparams);
+    if (!model) {
+        return make_string_array(env, {"ERR", "Failed to load embedding GGUF model."});
+    }
+
+    const int safeCtx = std::max(128, static_cast<int>(nCtx));
+    const int onlineCores = std::max(1, static_cast<int>(sysconf(_SC_NPROCESSORS_ONLN)));
+    const int safeThreads = std::max(1, std::min(onlineCores, static_cast<int>(nThreads)));
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.embeddings = true;
+    cparams.pooling_type = static_cast<enum llama_pooling_type>(poolingType);
+    cparams.n_ctx = static_cast<uint32_t>(safeCtx);
+    cparams.n_batch = static_cast<uint32_t>(safeCtx);
+    cparams.n_ubatch = static_cast<uint32_t>(safeCtx);
+    cparams.n_threads = safeThreads;
+    cparams.n_threads_batch = safeThreads;
+
+    llama_context * ctx = llama_init_from_model(model, cparams);
+    if (!ctx) {
+        llama_model_free(model);
+        return make_string_array(env, {"ERR", "Failed to create embedding context."});
+    }
+
+    if (llama_model_has_encoder(model) && llama_model_has_decoder(model)) {
+        llama_free(ctx);
+        llama_model_free(model);
+        return make_string_array(env, {"ERR", "Encoder-decoder models are not supported for embeddings in llama.cpp."});
+    }
+
+    g_emb_model = model;
+    g_emb_context = ctx;
+
+    const int32_t nEmbdOut = llama_model_n_embd_out(model) > 0 ? llama_model_n_embd_out(model) : llama_model_n_embd(model);
+    const int actualPooling = static_cast<int>(llama_pooling_type(ctx));
+    const int32_t nCtxTrain = llama_model_n_ctx_train(model);
+    const uint32_t nCtxActual = llama_n_ctx(ctx);
+    const uint64_t sizeBytes = llama_model_size(model);
+    const bool encoderOnly = llama_model_has_encoder(model) && !llama_model_has_decoder(model);
+
+    return make_string_array(env, {
+        "OK",
+        std::to_string(nEmbdOut),
+        std::to_string(actualPooling),
+        std::to_string(nCtxTrain),
+        std::to_string(nCtxActual),
+        std::to_string(sizeBytes),
+        encoderOnly ? "true" : "false"
+    });
+}
+
+} // namespace
+
+extern "C" {
+
+JNIEXPORT void JNICALL
+Java_com_sae_llama_LlamaNative_nativeInit(JNIEnv * env, jobject /*thiz*/, jstring jNativeLibDir) {
+    if (g_backend_initialized.exchange(true)) {
+        return;
+    }
+    llama_log_set(sae_android_log_callback, nullptr);
+    const std::string nativeLibDir = jstring_to_std(env, jNativeLibDir);
+#ifdef GGML_USE_BACKEND_DL
+    if (!nativeLibDir.empty()) {
+        SAE_LOGI("Loading ggml backends from: %s", nativeLibDir.c_str());
+        ggml_backend_load_all_from_path(nativeLibDir.c_str());
+    }
+#else
+    (void) nativeLibDir;
+#endif
+    llama_backend_init();
+    SAE_LOGI("llama_backend_init complete. Backends: %s", get_loaded_backends_summary().c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_sae_llama_LlamaNative_nativeGetSystemInfo(JNIEnv * env, jobject /*thiz*/) {
+    const char * info = llama_print_system_info();
+    std::string result = info ? info : "";
+    result += "\nLoaded Backends: " + get_loaded_backends_summary();
+#ifdef GGML_USE_KLEIDIAI
+    result += "\nKleidiAI: Enabled";
+#endif
+    return env->NewStringUTF(result.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_sae_llama_LlamaNative_nativeGetLoadedBackends(JNIEnv * env, jobject /*thiz*/) {
+    return env->NewStringUTF(get_loaded_backends_summary().c_str());
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_com_sae_llama_LlamaNative_nativeLoadModel(
+        JNIEnv * env,
+        jobject /*thiz*/,
+        jstring jPath,
+        jint nCtx,
+        jint nBatch,
+        jint nUbatch,
+        jint nThreads,
+        jint loadMode,
+        jint flashAttn,
+        jstring jChatTemplateOverride) {
+    const std::string path = jstring_to_std(env, jPath);
+    const std::string tmplOverride = jstring_to_std(env, jChatTemplateOverride);
+    return load_chat_model_common(env, path, -1, nCtx, nBatch, nUbatch, nThreads, loadMode, flashAttn, tmplOverride);
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_com_sae_llama_LlamaNative_nativeLoadModelFd(
+        JNIEnv * env,
+        jobject /*thiz*/,
+        jint fd,
+        jstring jDisplayPath,
+        jint nCtx,
+        jint nBatch,
+        jint nUbatch,
+        jint nThreads,
+        jint loadMode,
+        jint flashAttn,
+        jstring jChatTemplateOverride) {
+    const std::string path = jstring_to_std(env, jDisplayPath);
+    const std::string tmplOverride = jstring_to_std(env, jChatTemplateOverride);
+    return load_chat_model_common(env, path, static_cast<int>(fd), nCtx, nBatch, nUbatch, nThreads, loadMode, flashAttn, tmplOverride);
+}
+
 JNIEXPORT void JNICALL
 Java_com_sae_llama_LlamaNative_nativeUnloadModel(JNIEnv * /*env*/, jobject /*thiz*/) {
     std::lock_guard<std::mutex> lock(g_chat_mutex);
@@ -313,6 +436,7 @@ Java_com_sae_llama_LlamaNative_nativeApplyLoraAdapters(
         JNIEnv * env,
         jobject /*thiz*/,
         jobjectArray jPaths,
+        jintArray jFds,
         jfloatArray jScales) {
     std::lock_guard<std::mutex> lock(g_chat_mutex);
     if (!g_model || !g_context) {
@@ -326,6 +450,8 @@ Java_com_sae_llama_LlamaNative_nativeApplyLoraAdapters(
         return make_string_array(env, {"OK", "0", ""});
     }
 
+    jint * fdsPtr = jFds ? env->GetIntArrayElements(jFds, nullptr) : nullptr;
+    const jsize fdsLen = jFds ? env->GetArrayLength(jFds) : 0;
     jfloat * scalesPtr = jScales ? env->GetFloatArrayElements(jScales, nullptr) : nullptr;
     std::vector<llama_adapter_lora *> loaded;
     std::vector<float> scales;
@@ -336,10 +462,29 @@ Java_com_sae_llama_LlamaNative_nativeApplyLoraAdapters(
         std::string path = jstring_to_std(env, jPath);
         env->DeleteLocalRef(jPath);
 
+        const int fd = (fdsPtr && i < fdsLen) ? static_cast<int>(fdsPtr[i]) : -1;
         float scale = (scalesPtr && i < env->GetArrayLength(jScales)) ? scalesPtr[i] : 1.0f;
-        llama_adapter_lora * adapter = llama_adapter_lora_init(g_model, path.c_str());
+
+        llama_adapter_lora * adapter = nullptr;
+        if (fd >= 0) {
+            int dupFd = dup(fd);
+            if (dupFd >= 0) {
+                FILE * fp = fdopen(dupFd, "rb");
+                if (fp) {
+                    std::rewind(fp);
+                    adapter = llama_adapter_lora_init_from_file_ptr(g_model, fp);
+                    std::fclose(fp);
+                } else {
+                    close(dupFd);
+                }
+            }
+        } else {
+            adapter = llama_adapter_lora_init(g_model, path.c_str());
+        }
+
         if (!adapter) {
             for (auto * a : loaded) llama_adapter_lora_free(a);
+            if (fdsPtr) env->ReleaseIntArrayElements(jFds, fdsPtr, JNI_ABORT);
             if (scalesPtr) env->ReleaseFloatArrayElements(jScales, scalesPtr, JNI_ABORT);
             return make_string_array(env, {
                 "ERR",
@@ -355,6 +500,9 @@ Java_com_sae_llama_LlamaNative_nativeApplyLoraAdapters(
         metaSummary << (archBuf[0] ? archBuf : "unknown");
     }
 
+    if (fdsPtr) {
+        env->ReleaseIntArrayElements(jFds, fdsPtr, JNI_ABORT);
+    }
     if (scalesPtr) {
         env->ReleaseFloatArrayElements(jScales, scalesPtr, JNI_ABORT);
     }
@@ -681,67 +829,22 @@ Java_com_sae_llama_LlamaNative_nativeLoadEmbeddingModel(
         jint nThreads,
         jint poolingType,
         jint loadMode) {
-    std::lock_guard<std::mutex> lock(g_emb_mutex);
-    unload_embedding_model_locked();
-
     const std::string path = jstring_to_std(env, jPath);
-    if (path.empty()) {
-        return make_string_array(env, {"ERR", "Embedding model path is empty."});
-    }
+    return load_embedding_model_common(env, path, -1, nCtx, nThreads, poolingType, loadMode);
+}
 
-    llama_model_params mparams = llama_model_default_params();
-    mparams.n_gpu_layers = 0;
-    mparams.load_mode = map_load_mode(loadMode);
-
-    llama_model * model = llama_model_load_from_file(path.c_str(), mparams);
-    if (!model) {
-        return make_string_array(env, {"ERR", "Failed to load embedding GGUF model."});
-    }
-
-    const int safeCtx = std::max(128, static_cast<int>(nCtx));
-    const int onlineCores = std::max(1, static_cast<int>(sysconf(_SC_NPROCESSORS_ONLN)));
-    const int safeThreads = std::max(1, std::min(onlineCores, static_cast<int>(nThreads)));
-
-    llama_context_params cparams = llama_context_default_params();
-    cparams.embeddings = true;
-    cparams.pooling_type = static_cast<enum llama_pooling_type>(poolingType);
-    cparams.n_ctx = static_cast<uint32_t>(safeCtx);
-    cparams.n_batch = static_cast<uint32_t>(safeCtx);
-    cparams.n_ubatch = static_cast<uint32_t>(safeCtx);
-    cparams.n_threads = safeThreads;
-    cparams.n_threads_batch = safeThreads;
-
-    llama_context * ctx = llama_init_from_model(model, cparams);
-    if (!ctx) {
-        llama_model_free(model);
-        return make_string_array(env, {"ERR", "Failed to create embedding context."});
-    }
-
-    if (llama_model_has_encoder(model) && llama_model_has_decoder(model)) {
-        llama_free(ctx);
-        llama_model_free(model);
-        return make_string_array(env, {"ERR", "Encoder-decoder models are not supported for embeddings in llama.cpp."});
-    }
-
-    g_emb_model = model;
-    g_emb_context = ctx;
-
-    const int32_t nEmbdOut = llama_model_n_embd_out(model) > 0 ? llama_model_n_embd_out(model) : llama_model_n_embd(model);
-    const int actualPooling = static_cast<int>(llama_pooling_type(ctx));
-    const int32_t nCtxTrain = llama_model_n_ctx_train(model);
-    const uint32_t nCtxActual = llama_n_ctx(ctx);
-    const uint64_t sizeBytes = llama_model_size(model);
-    const bool encoderOnly = llama_model_has_encoder(model) && !llama_model_has_decoder(model);
-
-    return make_string_array(env, {
-        "OK",
-        std::to_string(nEmbdOut),
-        std::to_string(actualPooling),
-        std::to_string(nCtxTrain),
-        std::to_string(nCtxActual),
-        std::to_string(sizeBytes),
-        encoderOnly ? "true" : "false"
-    });
+JNIEXPORT jobjectArray JNICALL
+Java_com_sae_llama_LlamaNative_nativeLoadEmbeddingModelFd(
+        JNIEnv * env,
+        jobject /*thiz*/,
+        jint fd,
+        jstring jDisplayPath,
+        jint nCtx,
+        jint nThreads,
+        jint poolingType,
+        jint loadMode) {
+    const std::string path = jstring_to_std(env, jDisplayPath);
+    return load_embedding_model_common(env, path, static_cast<int>(fd), nCtx, nThreads, poolingType, loadMode);
 }
 
 JNIEXPORT jfloatArray JNICALL
