@@ -1,6 +1,8 @@
 package com.example
 
+import android.Manifest
 import android.content.Context
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.prefs.RuntimePreferences
 import com.example.engine.DeviceResourceMonitor
@@ -18,17 +20,40 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import android.os.Looper
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class SaeCoreComponentsTest {
 
     @Test
-    fun `main activity launches cleanly without crashing`() {
+    fun `main activity launches cleanly and handles 32-bit activity result request codes`() {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         val activity = controller.get()
         assertNotNull(activity)
+
+        // Flush Compose effects (including POST_NOTIFICATIONS runtime request on Android 13+)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        // Explicitly exercise ActivityResultRegistry on MainActivity (FragmentActivity)
+        // which generates >= 0x10000 request codes and previously crashed on fragment:1.2.5
+        val permLauncher = activity.activityResultRegistry.register(
+            "test_perm",
+            ActivityResultContracts.RequestPermission()
+        ) { }
+        permLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        permLauncher.unregister()
+
+        val docLauncher = activity.activityResultRegistry.register(
+            "test_doc",
+            ActivityResultContracts.OpenDocument()
+        ) { }
+        docLauncher.launch(arrayOf("application/octet-stream", "*/*"))
+        docLauncher.unregister()
+
+        shadowOf(Looper.getMainLooper()).idle()
     }
 
     @Test
